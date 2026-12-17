@@ -4,8 +4,8 @@ struct InjectionMethodView: View {
     @Environment(AppState.self) private var appState
 
     private let methods: [(String, String, String, String)] = [
-        ("unicode", "Unicode 直接输入", "keyboard", "通过 Unicode 方式直接输入文本，兼容性最好"),
-        ("clipboard", "剪贴板粘贴", "doc.on.clipboard", "通过剪贴板粘贴文本，速度更快但会覆盖剪贴板内容")
+        ("unicode", "Unicode 直接输入", "keyboard", "不占用剪贴板"),
+        ("clipboard", "剪贴板粘贴", "doc.on.clipboard", "粘贴输入")
     ]
 
     var body: some View {

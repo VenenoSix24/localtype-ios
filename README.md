@@ -41,7 +41,7 @@
 ```bash
 git clone https://github.com/VenenoSix24/localtype-ios.git
 cd localtype-ios
-open LocalType_iOS.xcodeproj
+open LocalType.xcodeproj
 ```
 
 选择目标设备，⌘R 运行即可。
@@ -52,7 +52,7 @@ open LocalType_iOS.xcodeproj
 | 层        | 技术                                    |
 | -------- | --------------------------------------- |
 | 框架      | SwiftUI + @Observable                   |
-| 通信      | WebSocket (Starscream-style) + TCP probe |
+| 通信      | URLSessionWebSocketTask + TCP probe |
 | 本地存储  | UserDefaults + Codable                  |
 | 设计语言  | iOS 26 Liquid Glass（.glassEffect）     |
 

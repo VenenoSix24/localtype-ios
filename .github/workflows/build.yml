@@ -21,7 +21,7 @@ jobs:
     runs-on: macos-latest
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Build .app
         run: |
@@ -43,7 +43,7 @@ jobs:
           zip -r LocalType.ipa Payload/
           rm -rf Payload
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: LocalType
           path: LocalType.ipa
@@ -61,5 +61,9 @@ jobs:
             fi
             TAG="v$VERSION"
           fi
-          gh release create "$TAG" --draft --generate-notes --title "LocalType $TAG" LocalType.ipa \
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG" --draft $PRERELEASE_FLAG --generate-notes --title "LocalType iOS $TAG" LocalType.ipa \
             || gh release upload "$TAG" LocalType.ipa --clobber

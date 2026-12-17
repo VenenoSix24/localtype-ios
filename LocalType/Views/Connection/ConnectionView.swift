@@ -4,11 +4,9 @@ import Network
 struct ConnectionView: View {
     @Environment(AppState.self) private var appState
     @State private var showingManualConnect = false
-    @State private var lastOctet = ""
-    @State private var fullIP = ""
+    @State private var addressInput = ""
     @State private var portText = ""
     @State private var inputErrorMessage: String?
-    @State private var useFullIP = false
     @State private var detectedSubnet: String?
     @State private var localIP: String?
     @State private var cardsAppeared = false
@@ -49,36 +47,32 @@ struct ConnectionView: View {
                     // Connect section
                     sectionHeader("连接电脑")
 
-                    // Quick connect (subnet)
-                    if detectedSubnet != nil {
-                        Button {
-                            HapticManager.impact(.light)
-                            useFullIP = false
-                            showingManualConnect = true
-                        } label: {
-                            HStack(spacing: 12) {
-                                Image(systemName: "bolt.circle.fill")
-                                    .font(.title2)
-                                    .foregroundStyle(appState.accentColor.color)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("快速连接")
-                                        .font(.body.weight(.medium))
-                                        .foregroundStyle(.primary)
-                                    Text("输入 #编号 即可连接")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-                                Spacer()
-                                Image(systemName: "chevron.right")
-                                    .font(.caption.weight(.semibold))
-                                    .foregroundStyle(Color.secondary.opacity(0.4))
+                    Button {
+                        HapticManager.impact(.light)
+                        showingManualConnect = true
+                    } label: {
+                        HStack(spacing: 12) {
+                            Image(systemName: "bolt.circle.fill")
+                                .font(.title2)
+                                .foregroundStyle(appState.accentColor.color)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("手动连接")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text(detectedSubnet != nil ? "输入 #编号 或完整 IP 地址" : "输入完整 IP 地址")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
                             }
-                            .padding(14)
-                            .contentShape(Rectangle())
+                            Spacer()
+                            Image(systemName: "chevron.right")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(Color.secondary.opacity(0.4))
                         }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular, in: .rect(cornerRadius: 20))
+                        .padding(14)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .glassEffect(.regular, in: .rect(cornerRadius: 20))
 
                     // Help tip
                     if appState.pairedDevices.isEmpty && appState.connectionStatus == .disconnected {
@@ -86,7 +80,7 @@ struct ConnectionView: View {
                             Image(systemName: "lightbulb")
                                 .font(.title3)
                                 .foregroundStyle(.yellow)
-                            Text("在电脑端打开 LocalType 服务，\n输入编号即可连接")
+                            Text("打开电脑端 LocalType，\n输入 #编号 或 IP 即可连接")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                                 .multilineTextAlignment(.center)
@@ -94,19 +88,6 @@ struct ConnectionView: View {
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 12)
                     }
-
-                    // Full IP fallback
-                    Button {
-                        HapticManager.impact(.light)
-                        useFullIP = true
-                        showingManualConnect = true
-                    } label: {
-                        Text("没有找到设备？试试用完整 IP 地址连接")
-                            .font(.caption)
-                            .foregroundStyle(appState.accentColor.color)
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.top, 12)
                 }
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
@@ -139,29 +120,21 @@ struct ConnectionView: View {
                 }
             }
 
-            // Pairing overlay
-            if appState.showingPairingSheet {
-                pairingOverlay
-            }
         }
         .alert("连接电脑", isPresented: $showingManualConnect) {
-            if useFullIP || detectedSubnet == nil {
-                TextField("IP 地址", text: $fullIP)
-                    .keyboardType(.numbersAndPunctuation)
-                    .monospaced()
-            } else if detectedSubnet != nil {
-                TextField("编号（如 101）", text: $lastOctet)
-                    .keyboardType(.numberPad)
-                    .monospaced()
-            }
+            TextField(
+                detectedSubnet != nil ? "#编号（如 101）或 IP 地址" : "完整 IP 地址",
+                text: $addressInput
+            )
+            .keyboardType(.numbersAndPunctuation)
+            .monospaced()
 
             TextField("端口（默认 8765）", text: $portText)
                 .keyboardType(.numberPad)
                 .monospaced()
 
             Button("取消", role: .cancel) {
-                lastOctet = ""
-                fullIP = ""
+                addressInput = ""
                 portText = ""
             }
 
@@ -171,10 +144,10 @@ struct ConnectionView: View {
             }
             .disabled(connectDisabled)
         } message: {
-            if useFullIP || detectedSubnet == nil {
+            if let subnet = detectedSubnet {
+                Text("当前网段 \(subnet)x，可输入 #编号 或完整 IP")
+            } else {
                 Text("输入电脑端的完整 IP 地址")
-            } else if detectedSubnet != nil {
-                Text("输入电脑端显示的 #编号")
             }
         }
         .alert("地址无效", isPresented: .init(
@@ -206,38 +179,46 @@ struct ConnectionView: View {
             targetPort = parsedPort
         }
 
-        let targetIP: String
-        if useFullIP || detectedSubnet == nil {
-            let trimmed = fullIP.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.contains(":") {
-                let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
-                guard parts.count == 2,
-                      !parts[0].isEmpty,
-                      let inlinePort = Int(parts[1]),
-                      (1024...65535).contains(inlinePort) else {
-                    inputErrorMessage = "请输入有效的 IP 地址和端口"
-                    return
-                }
-                targetIP = parts[0]
-                targetPort = inlinePort
-            } else {
-                guard !trimmed.isEmpty, !trimmed.contains(" ") else {
-                    inputErrorMessage = "请输入有效的 IP 地址"
-                    return
-                }
-                targetIP = trimmed
-            }
-        } else {
-            let trimmedOctet = lastOctet.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let num = Int(trimmedOctet), (0...255).contains(num) else {
-                inputErrorMessage = "请输入 0 到 255 之间的编号"
+        let trimmed = addressInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        var hostPart = trimmed
+        if trimmed.contains(":") {
+            let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
+            guard parts.count == 2,
+                  !parts[0].trimmingCharacters(in: .whitespaces).isEmpty,
+                  let inlinePort = Int(parts[1].trimmingCharacters(in: .whitespaces)),
+                  (1024...65535).contains(inlinePort) else {
+                inputErrorMessage = "请输入有效的地址和端口"
                 return
             }
-            targetIP = (detectedSubnet ?? "") + "\(num)"
+            hostPart = parts[0].trimmingCharacters(in: .whitespaces)
+            targetPort = inlinePort
         }
 
-        lastOctet = ""
-        fullIP = ""
+        guard !hostPart.isEmpty, !hostPart.contains(" ") else {
+            inputErrorMessage = "请输入有效的 #编号 或 IP 地址"
+            return
+        }
+
+        let isExplicitCode = hostPart.hasPrefix("#")
+        let codeBody = isExplicitCode ? String(hostPart.dropFirst()).trimmingCharacters(in: .whitespaces) : hostPart
+        let isDigitsOnly = !codeBody.isEmpty && codeBody.count <= 3 && codeBody.allSatisfy(\.isNumber)
+
+        let targetIP: String
+        if isExplicitCode || isDigitsOnly {
+            guard let num = Int(codeBody), (0...255).contains(num) else {
+                inputErrorMessage = "编号需在 0 到 255 之间"
+                return
+            }
+            guard let subnet = detectedSubnet else {
+                inputErrorMessage = "未检测到局域网网段，请输入完整 IP 地址"
+                return
+            }
+            targetIP = subnet + "\(num)"
+        } else {
+            targetIP = hostPart
+        }
+
+        addressInput = ""
         portText = ""
         appState.connect(to: targetIP, port: targetPort)
     }
@@ -314,29 +295,7 @@ struct ConnectionView: View {
     // MARK: - Connect Button
 
     private var connectDisabled: Bool {
-        if useFullIP || detectedSubnet == nil {
-            return fullIP.trimmingCharacters(in: .whitespaces).isEmpty
-        }
-        return lastOctet.trimmingCharacters(in: .whitespaces).isEmpty
-    }
-
-    // MARK: - Pairing Overlay
-
-    private var pairingOverlay: some View {
-        ZStack {
-            Color.black.opacity(0.3)
-                .ignoresSafeArea()
-                .onTapGesture {
-                    appState.disconnect()
-                }
-
-            PairingSheet()
-        }
-        .transition(.asymmetric(
-            insertion: .opacity.combined(with: .scale(scale: 0.9)),
-            removal: .opacity.combined(with: .scale(scale: 0.95))
-        ))
-        .zIndex(1)
+        addressInput.trimmingCharacters(in: .whitespaces).isEmpty
     }
 
     // MARK: - Connection Hero Card

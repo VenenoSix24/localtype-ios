@@ -29,10 +29,10 @@ struct InputBar: View {
                     .padding(.trailing, 8)
                     .padding(.vertical, 10)
 
+                let isBlank = appState.inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 ZStack {
                     Button {
                         appState.sendText()
-                        HapticManager.impact(.light)
                     } label: {
                         Image(systemName: "arrow.up")
                             .font(.system(size: 14, weight: .bold))
@@ -42,11 +42,11 @@ struct InputBar: View {
                     }
                 }
                 .frame(width: 44, height: 40)
-                .offset(y: -1) // 向上微调 1 像素以抵消文本 Baseline 偏差
-                .opacity(appState.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.4 : 1)
-                .scaleEffect(appState.inputText.trimmingCharacters(in: .whitespaces).isEmpty ? 0.85 : 1)
-                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: appState.inputText.isEmpty)
-                .disabled(appState.inputText.trimmingCharacters(in: .whitespaces).isEmpty || appState.connectionStatus != .connected)
+                .offset(y: -1)
+                .opacity(isBlank ? 0.4 : 1)
+                .scaleEffect(isBlank ? 0.85 : 1)
+                .animation(.spring(response: 0.25, dampingFraction: 0.7), value: isBlank)
+                .disabled(isBlank || appState.connectionStatus != .connected)
             }
             .glassEffect(.regular, in: .rect(cornerRadius: 20))
         }

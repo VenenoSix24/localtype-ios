@@ -87,6 +87,11 @@ final class StorageService: @unchecked Sendable {
         set { defaults.set(newValue, forKey: "last_input_date") }
     }
 
+    var firstInputDate: String {
+        get { defaults.string(forKey: "first_input_date") ?? "" }
+        set { defaults.set(newValue, forKey: "first_input_date") }
+    }
+
     // MARK: - Injection Method
 
     var injectionMethod: String {

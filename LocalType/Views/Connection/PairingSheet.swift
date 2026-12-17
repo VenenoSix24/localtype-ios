@@ -43,12 +43,30 @@ struct PairingSheet: View {
                     .frame(width: 1, height: 1)
             }
             .onTapGesture { isFocused = true }
+            .onAppear { isFocused = true }
             .onChange(of: code) { _, new in
-                code = String(new.prefix(6).filter { $0.isNumber })
-                if code.count == 6 {
-                    HapticManager.notification(.success)
-                    appState.submitPairingCode(code)
+                let filtered = String(new.prefix(6).filter { $0.isNumber })
+                if filtered != new {
+                    code = filtered
+                    return
                 }
+                if filtered.count == 6 {
+                    HapticManager.notification(.success)
+                    appState.submitPairingCode(filtered)
+                }
+            }
+            .onChange(of: appState.pairingError) { _, err in
+                if err != nil {
+                    code = ""
+                    isFocused = true
+                }
+            }
+
+            if let error = appState.pairingError {
+                Text(error)
+                    .font(.caption)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
             }
 
             // Buttons

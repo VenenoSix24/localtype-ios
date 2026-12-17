@@ -207,10 +207,7 @@ struct MessageBubble: View {
         }
 
         Button {
-            appState.inputText = message.text
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
-                appState.sendText()
-            }
+            appState.sendDirectText(message.text)
         } label: {
             Label("再次发送", systemImage: "arrow.up.circle")
         }

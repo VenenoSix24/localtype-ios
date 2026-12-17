@@ -5,6 +5,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
     private var task: URLSessionWebSocketTask?
     private var heartbeatTimer: DispatchSourceTimer?
     private var reconnectTimer: DispatchSourceTimer?
+    private var lastPongAt: Date?
     private var reconnectAttempts = 0
     private let maxReconnectAttempts = 5
     private var isDisconnecting = false
@@ -15,6 +16,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
     var onError: (@MainActor @Sendable (String) -> Void)?
 
     private var lastConnectedIP: String?
+    private var lastConnectedPort: Int = DiscoveredDevice.defaultPort
 
     override init() {
         super.init()
@@ -25,48 +27,65 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
 
     // MARK: - Public API
 
-    func connect(to ip: String) {
+    func connect(to ip: String, port: Int = DiscoveredDevice.defaultPort) {
         isDisconnecting = false
         lastConnectedIP = ip
+        lastConnectedPort = port
         reconnectAttempts = 0
-        doConnect(ip: ip)
+        doConnect(ip: ip, port: port)
     }
 
     func disconnect(sendClose: Bool = true) {
         isDisconnecting = true
         stopReconnect()
         stopHeartbeat()
-        if sendClose, let task {
-            // Send WebSocket close frame so server knows we're disconnecting
-            task.send(.string("{\"type\":\"close\"}")) { _ in }
-            task.cancel(with: .goingAway, reason: nil)
+        if let task {
+            if sendClose {
+                task.cancel(with: .goingAway, reason: nil)
+            } else {
+                task.cancel()
+            }
         }
         task = nil
         lastConnectedIP = nil
+        lastConnectedPort = DiscoveredDevice.defaultPort
         reconnectAttempts = 0
     }
 
-    func send(_ message: [String: Any]) {
+    func send(_ message: [String: Any], completion: (@MainActor @Sendable (Error?) -> Void)? = nil) {
         guard let data = try? JSONSerialization.data(withJSONObject: message),
-              let str = String(data: data, encoding: .utf8) else { return }
-        task?.send(.string(str)) { [weak self] error in
-            if let error {
-                Task { @MainActor [weak self] in
+              let str = String(data: data, encoding: .utf8) else {
+            if let completion {
+                Task { @MainActor in completion(nil) }
+            }
+            return
+        }
+        guard let currentTask = task else {
+            if let completion {
+                Task { @MainActor in completion(URLError(.notConnectedToInternet)) }
+            }
+            return
+        }
+        currentTask.send(.string(str)) { [weak self] error in
+            Task { @MainActor [weak self] in
+                if let error {
                     self?.onError?("发送失败: \(error.localizedDescription)")
                 }
+                completion?(error)
             }
         }
     }
 
-    var isConnected: Bool {
-        task != nil
-    }
-
     // MARK: - Private
 
-    private func doConnect(ip: String) {
+    private func doConnect(ip: String, port: Int) {
         guard !isDisconnecting else { return }
-        guard let url = URL(string: "wss://\(ip):8765") else { return }
+        guard let url = URL(string: "wss://\(ip):\(port)") else {
+            Task { @MainActor [weak self] in
+                self?.onError?("无效地址")
+            }
+            return
+        }
         let newTask = session?.webSocketTask(with: url)
         self.task = newTask
         newTask?.resume()
@@ -76,13 +95,12 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
     private func receiveLoop() {
         guard let currentTask = task, !isDisconnecting else { return }
         currentTask.receive { [weak self] result in
-            // receive() callback may fire on URLSession's internal queue, NOT on delegateQueue.
-            // Dispatch ALL state access to MainActor.
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 guard self.task === currentTask, !self.isDisconnecting else { return }
                 switch result {
                 case .success(let message):
+                    self.lastPongAt = Date()
                     switch message {
                     case .string(let text):
                         self.handleText(text)
@@ -95,6 +113,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
                     }
                     self.receiveLoop()
                 case .failure:
+                    self.stopHeartbeat()
                     self.onDisconnected?()
                     self.tryReconnect()
                 }
@@ -114,10 +133,22 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
 
     func startHeartbeat() {
         stopHeartbeat()
+        lastPongAt = Date()
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 25, repeating: 25)
         timer.setEventHandler { [weak self] in
-            self?.send(["type": "ping"])
+            guard let self, !self.isDisconnecting else { return }
+            if let lastPong = self.lastPongAt, Date().timeIntervalSince(lastPong) >= 60 {
+                self.stopHeartbeat()
+                self.task?.cancel(with: .goingAway, reason: nil)
+                self.task = nil
+                Task { @MainActor [weak self] in
+                    self?.onDisconnected?()
+                }
+                self.tryReconnect()
+                return
+            }
+            self.send(["type": "ping"])
         }
         self.heartbeatTimer = timer
         timer.resume()
@@ -137,12 +168,14 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
             stopReconnect()
             return
         }
+        let delay = min(30.0, pow(2.0, Double(reconnectAttempts)))
+        let port = lastConnectedPort
         reconnectAttempts += 1
         stopReconnect()
         let timer = DispatchSource.makeTimerSource(queue: .main)
-        timer.schedule(deadline: .now() + 2)
+        timer.schedule(deadline: .now() + delay)
         timer.setEventHandler { [weak self] in
-            self?.doConnect(ip: ip)
+            self?.doConnect(ip: ip, port: port)
         }
         self.reconnectTimer = timer
         timer.resume()
@@ -158,7 +191,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
     func urlSession(_ session: URLSession, webSocketTask: URLSessionWebSocketTask,
                     didOpenWithProtocol protocol: String?) {
         Task { @MainActor [weak self] in
-            guard let self, !self.isDisconnecting else { return }
+            guard let self, self.task === webSocketTask, !self.isDisconnecting else { return }
             self.stopReconnect()
             self.reconnectAttempts = 0
             self.startHeartbeat()
@@ -176,7 +209,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
         }
     }
 
-    // MARK: - Convenience: build protocol messages
+    // MARK: - Protocol Messages
 
     static func authMessage(deviceId: String, token: String) -> [String: Any] {
         ["type": "auth", "device_id": deviceId, "token": token, "os": "ios"]

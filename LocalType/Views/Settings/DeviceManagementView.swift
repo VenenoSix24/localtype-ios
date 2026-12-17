@@ -29,7 +29,7 @@ struct DeviceManagementView: View {
                             Text(device.displayName)
                                 .font(.body.weight(.medium))
                             HStack(spacing: 6) {
-                                Text(device.ip)
+                                Text(device.addressLabel)
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .monospaced()

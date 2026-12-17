@@ -6,6 +6,8 @@ struct ConnectionView: View {
     @State private var showingManualConnect = false
     @State private var lastOctet = ""
     @State private var fullIP = ""
+    @State private var portText = ""
+    @State private var inputErrorMessage: String?
     @State private var useFullIP = false
     @State private var detectedSubnet: String?
     @State private var localIP: String?
@@ -30,9 +32,9 @@ struct ConnectionView: View {
                         ForEach(Array(appState.pairedDevices.enumerated()), id: \.element.id) { index, device in
                             DeviceCard(
                                 device: device,
-                                isConnected: appState.connectionStatus == .connected && appState.remoteServerId == device.id,
+                                isConnected: isDeviceConnected(device),
                                 isPaired: true,
-                                onTap: { connectWithDelay(device.ip) },
+                                onTap: { connectWithDelay(device) },
                                 onRemove: { appState.removePairedDevice(id: device.id) }
                             )
                             .opacity(cardsAppeared ? 1 : 0)
@@ -145,7 +147,7 @@ struct ConnectionView: View {
         .alert("连接电脑", isPresented: $showingManualConnect) {
             if useFullIP || detectedSubnet == nil {
                 TextField("IP 地址", text: $fullIP)
-                    .keyboardType(.decimalPad)
+                    .keyboardType(.numbersAndPunctuation)
                     .monospaced()
             } else if detectedSubnet != nil {
                 TextField("编号（如 101）", text: $lastOctet)
@@ -153,22 +155,19 @@ struct ConnectionView: View {
                     .monospaced()
             }
 
+            TextField("端口（默认 8765）", text: $portText)
+                .keyboardType(.numberPad)
+                .monospaced()
+
             Button("取消", role: .cancel) {
                 lastOctet = ""
                 fullIP = ""
+                portText = ""
             }
 
             Button("连接") {
                 HapticManager.impact(.light)
-                let ip: String
-                if useFullIP || detectedSubnet == nil {
-                    ip = fullIP
-                } else {
-                    ip = (detectedSubnet ?? "") + lastOctet
-                }
-                appState.connect(to: ip)
-                lastOctet = ""
-                fullIP = ""
+                submitManualConnect()
             }
             .disabled(connectDisabled)
         } message: {
@@ -178,16 +177,79 @@ struct ConnectionView: View {
                 Text("输入电脑端显示的 #编号")
             }
         }
+        .alert("地址无效", isPresented: .init(
+            get: { inputErrorMessage != nil },
+            set: { if !$0 { inputErrorMessage = nil } }
+        )) {
+            Button("好的", role: .cancel) { inputErrorMessage = nil }
+        } message: {
+            Text(inputErrorMessage ?? "")
+        }
+    }
+
+    private func isDeviceConnected(_ device: DiscoveredDevice) -> Bool {
+        guard appState.connectionStatus == .connected else { return false }
+        if !appState.remoteServerId.isEmpty {
+            return appState.remoteServerId == device.id
+        }
+        return appState.remoteServerIP == device.ip && appState.remoteServerPort == device.port
+    }
+
+    private func submitManualConnect() {
+        let trimmedPort = portText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var targetPort = DiscoveredDevice.defaultPort
+        if !trimmedPort.isEmpty {
+            guard let parsedPort = Int(trimmedPort), (1024...65535).contains(parsedPort) else {
+                inputErrorMessage = "端口号需在 1024 到 65535 之间"
+                return
+            }
+            targetPort = parsedPort
+        }
+
+        let targetIP: String
+        if useFullIP || detectedSubnet == nil {
+            let trimmed = fullIP.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.contains(":") {
+                let parts = trimmed.split(separator: ":", maxSplits: 1).map(String.init)
+                guard parts.count == 2,
+                      !parts[0].isEmpty,
+                      let inlinePort = Int(parts[1]),
+                      (1024...65535).contains(inlinePort) else {
+                    inputErrorMessage = "请输入有效的 IP 地址和端口"
+                    return
+                }
+                targetIP = parts[0]
+                targetPort = inlinePort
+            } else {
+                guard !trimmed.isEmpty, !trimmed.contains(" ") else {
+                    inputErrorMessage = "请输入有效的 IP 地址"
+                    return
+                }
+                targetIP = trimmed
+            }
+        } else {
+            let trimmedOctet = lastOctet.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let num = Int(trimmedOctet), (0...255).contains(num) else {
+                inputErrorMessage = "请输入 0 到 255 之间的编号"
+                return
+            }
+            targetIP = (detectedSubnet ?? "") + "\(num)"
+        }
+
+        lastOctet = ""
+        fullIP = ""
+        portText = ""
+        appState.connect(to: targetIP, port: targetPort)
     }
 
     // MARK: - Connect with Animation Delay
 
-    private func connectWithDelay(_ ip: String) {
-        guard !showConnecting, appState.connectionStatus != .connected else { return }
+    private func connectWithDelay(_ device: DiscoveredDevice) {
+        guard !showConnecting, !isDeviceConnected(device) else { return }
         HapticManager.impact(.light)
         showConnecting = true
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) {
-            appState.connect(to: ip)
+            appState.connect(to: device.ip, port: device.port)
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
                 showConnecting = false
             }
@@ -324,7 +386,13 @@ struct ConnectionView: View {
                             .lineLimit(1)
                             .contentTransition(.opacity)
                             .animation(.easeInOut(duration: 0.4), value: displayStatus)
-                        Text(displayStatus == .connected && !appState.remoteServerIP.isEmpty ? appState.remoteServerIP : " ")
+                        Text(
+                            displayStatus == .connected && !appState.remoteServerIP.isEmpty
+                                ? (appState.remoteServerPort == DiscoveredDevice.defaultPort
+                                    ? appState.remoteServerIP
+                                    : "\(appState.remoteServerIP):\(appState.remoteServerPort)")
+                                : " "
+                        )
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                             .monospaced()

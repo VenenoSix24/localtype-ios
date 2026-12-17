@@ -17,6 +17,7 @@ final class AppState {
     var authStatus: AuthStatus = .unauthenticated
     var remoteServerName: String = ""
     var remoteServerIP: String = ""
+    var remoteServerPort: Int = DiscoveredDevice.defaultPort
     var remoteServerId: String = ""
     var remoteServerOS: String = ""
 
@@ -38,6 +39,7 @@ final class AppState {
     private var todayDate: String = ""
     var streakDays: Int = 0
     private var lastInputDate: String = ""
+    private var firstInputDate: String = ""
     var isProbing: Bool = false
 
     // MARK: - Achievements
@@ -80,6 +82,7 @@ final class AppState {
 
     // MARK: - Pairing
     var showingPairingSheet: Bool = false
+    var pairingError: String?
 
     // MARK: - Navigation
     var selectedTab: Int = 0
@@ -89,8 +92,17 @@ final class AppState {
     private let discovery = DiscoveryService()
     private let ws = WebSocketService()
     private var lastConnectedIP: String?
+    private var lastConnectedPort: Int = DiscoveredDevice.defaultPort
     private var connectTimer: DispatchSourceTimer?
-    private var triedServerId: String?  // serverId whose token was used for auth
+    private var triedServerId: String?
+    private var fallbackAuthQueue: [(serverId: String, token: String)] = []
+    private var msgSeq: Int = 0
+    @ObservationIgnored private lazy var probeSession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2
+        config.timeoutIntervalForResource = 2
+        return URLSession(configuration: config, delegate: InsecureDelegate(), delegateQueue: nil)
+    }()
 
     init() {
         deviceId = storage.deviceId
@@ -98,14 +110,13 @@ final class AppState {
         loadState()
         setupWebSocket()
         setupDiscovery()
-        checkToday()
+        refreshDailyStats()
     }
 
     // MARK: - State Loading
 
     private func loadState() {
         pairedDevices = storage.loadPairedDevices()
-        // Default to offline until probed
         for idx in pairedDevices.indices {
             pairedDevices[idx].isOnline = false
         }
@@ -115,9 +126,14 @@ final class AppState {
         todayDate = storage.todayDate
         streakDays = storage.streakDays
         lastInputDate = storage.lastInputDate
+        firstInputDate = storage.firstInputDate
+        if firstInputDate.isEmpty && !lastInputDate.isEmpty {
+            firstInputDate = lastInputDate
+            storage.firstInputDate = firstInputDate
+        }
         injectionMethod = storage.injectionMethod
         colorScheme = storage.colorScheme
-        accentColor = ThemeColor(rawValue: storage.accentColor) ?? .blue
+        accentColor = ThemeColor(rawValue: storage.accentColor) ?? .green
         bubbleStyle = BubbleStyle(rawValue: storage.bubbleStyle) ?? .liquidGlass
         autoJumpToInput = storage.autoJumpToInput
         hapticEnabled = storage.hapticEnabled
@@ -136,6 +152,7 @@ final class AppState {
             }
             if let pIdx = self.pairedDevices.firstIndex(where: { $0.id == device.id }) {
                 self.pairedDevices[pIdx].ip = device.ip
+                self.pairedDevices[pIdx].port = device.port
                 self.pairedDevices[pIdx].name = device.name
                 self.pairedDevices[pIdx].os = device.os
                 self.pairedDevices[pIdx].isOnline = true
@@ -157,7 +174,7 @@ final class AppState {
         isScanning = false
     }
 
-    // MARK: - Device Probe (TCP reachability check)
+    // MARK: - Device Probe
 
     func probeAllDevices() {
         guard !isProbing else { return }
@@ -166,13 +183,13 @@ final class AppState {
         let group = DispatchGroup()
         for device in pairedDevices {
             group.enter()
-            probeDevice(ip: device.ip) { online in
-                Task { @MainActor [weak self] in
+            probeDevice(ip: device.ip, port: device.port) { [weak self] online in
+                Task { @MainActor in
+                    defer { group.leave() }
                     guard let self else { return }
                     if let idx = self.pairedDevices.firstIndex(where: { $0.id == device.id }) {
                         self.pairedDevices[idx].isOnline = online
                     }
-                    group.leave()
                 }
             }
         }
@@ -186,22 +203,30 @@ final class AppState {
         }
     }
 
-    private func probeDevice(ip: String, completion: @escaping @Sendable (Bool) -> Void) {
-        guard let url = URL(string: "https://\(ip):8765") else {
+    private func probeDevice(ip: String, port: Int, completion: @escaping @Sendable (Bool) -> Void) {
+        guard let url = URL(string: "https://\(ip):\(port)") else {
             completion(false)
             return
         }
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2
-        let session = URLSession(configuration: config, delegate: InsecureDelegate(), delegateQueue: nil)
-        let task = session.dataTask(with: url) { _, _, error in
-            // Any response (even error) means the port is open
-            completion(error == nil || (error as? URLError)?.code != .cannotConnectToHost)
+        let task = probeSession.dataTask(with: url) { _, _, error in
+            if error == nil {
+                completion(true)
+                return
+            }
+            if let urlError = error as? URLError {
+                let reachableCodes: Set<URLError.Code> = [
+                    .badServerResponse,
+                    .cannotParseResponse,
+                    .zeroByteResource,
+                ]
+                completion(reachableCodes.contains(urlError.code))
+                return
+            }
+            completion(false)
         }
         task.resume()
     }
 
-    // Allow self-signed certificates for probe
     private class InsecureDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
         func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
@@ -219,36 +244,29 @@ final class AppState {
         ws.onConnected = { [weak self] in
             guard let self else { return }
             self.connectionStatus = .connected
-            let cleanName: String
-            if let range = self.remoteServerName.range(of: " (") {
-                cleanName = String(self.remoteServerName[..<range.lowerBound])
-            } else if let range = self.remoteServerName.range(of: "(") {
-                cleanName = String(self.remoteServerName[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-            } else {
-                cleanName = self.remoteServerName
-            }
+            let cleanName = self.stripParens(self.remoteServerName)
             self.addSystemMessage("已连接到 \(cleanName)")
+
             let tokens = self.storage.loadTokens()
-            // Find token: by serverId → by IP → by any paired device (IP may have changed)
-            let token: String?
-            var matchedServerId: String? = nil
-            if !self.remoteServerId.isEmpty {
-                token = tokens[self.remoteServerId]
-            } else if let t = tokens[self.remoteServerIP] {
-                token = t
-            } else {
-                // IP changed — try paired devices with serverId-based tokens
-                let match = self.pairedDevices
-                    .filter { !$0.id.isEmpty && $0.id != $0.ip }
-                    .first { tokens[$0.id] != nil }
-                token = match.flatMap { tokens[$0.id] }
-                matchedServerId = match?.id
-            }
-            self.triedServerId = matchedServerId
-            if let token {
+            self.triedServerId = nil
+            self.fallbackAuthQueue = []
+
+            if !self.remoteServerId.isEmpty, let token = tokens[self.remoteServerId] {
+                self.ws.send(WebSocketService.authMessage(deviceId: self.deviceId, token: token))
+            } else if let token = tokens[self.remoteServerIP] {
                 self.ws.send(WebSocketService.authMessage(deviceId: self.deviceId, token: token))
             } else {
-                self.ws.send(WebSocketService.requestPairingMessage(deviceName: self.deviceName, deviceId: self.deviceId))
+                let candidates: [(serverId: String, token: String)] = self.pairedDevices.compactMap { dev in
+                    guard !dev.id.isEmpty, let token = tokens[dev.id] else { return nil }
+                    return (dev.id, token)
+                }
+                if let first = candidates.first {
+                    self.triedServerId = first.serverId
+                    self.fallbackAuthQueue = Array(candidates.dropFirst())
+                    self.ws.send(WebSocketService.authMessage(deviceId: self.deviceId, token: first.token))
+                } else {
+                    self.ws.send(WebSocketService.requestPairingMessage(deviceName: self.deviceName, deviceId: self.deviceId))
+                }
             }
         }
 
@@ -257,6 +275,8 @@ final class AppState {
             if self.connectionStatus != .disconnected {
                 self.connectionStatus = .disconnected
                 self.authStatus = .unauthenticated
+                self.showingPairingSheet = false
+                self.pairingError = nil
                 self.addSystemMessage("已断开连接")
             }
         }
@@ -267,8 +287,7 @@ final class AppState {
 
         ws.onError = { [weak self] _ in
             self?.connectionStatus = .error
-            // Mark device as offline
-            if let self, let idx = self.pairedDevices.firstIndex(where: { $0.ip == self.remoteServerIP }) {
+            if let self, let idx = self.pairedDevices.firstIndex(where: { $0.ip == self.remoteServerIP && $0.port == self.remoteServerPort }) {
                 self.pairedDevices[idx].isOnline = false
             }
         }
@@ -276,46 +295,52 @@ final class AppState {
 
     // MARK: - Connection
 
-    func connect(to ip: String) {
-        // Fully clean up any existing connection attempt
+    func connect(to rawIP: String, port: Int = DiscoveredDevice.defaultPort) {
+        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty, (1024...65535).contains(port) else { return }
+
         connectTimer?.cancel()
         connectTimer = nil
-        ws.disconnect()
+        ws.disconnect(sendClose: false)
 
-        if let d = discoveredDevices.first(where: { $0.ip == ip }) {
-            // Found via discovery — has serverId
-            remoteServerName = d.name
+        if let d = discoveredDevices.first(where: { $0.ip == ip && $0.port == port }) {
+            remoteServerName = d.displayName
+            remoteServerId = d.id
+            remoteServerOS = d.os ?? ""
+        } else if let d = pairedDevices.first(where: { $0.ip == ip && $0.port == port }) {
+            remoteServerName = d.displayName
             remoteServerId = d.id
             remoteServerOS = d.os ?? ""
         } else if let d = pairedDevices.first(where: { $0.ip == ip }) {
-            // Found in paired list by IP
-            remoteServerName = d.name
+            remoteServerName = d.displayName
             remoteServerId = d.id
             remoteServerOS = d.os ?? ""
         } else {
-            // New IP — serverId unknown, will be set after auth
             remoteServerName = "桌面端"
             remoteServerId = ""
+            remoteServerOS = ""
         }
 
         remoteServerIP = ip
+        remoteServerPort = port
         lastConnectedIP = ip
+        lastConnectedPort = port
         connectionStatus = .connecting
         authStatus = .unauthenticated
-        ws.connect(to: ip)
+        pairingError = nil
+        showingPairingSheet = false
+        ws.connect(to: ip, port: port)
 
-        // 5 second timeout
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + 5)
         timer.setEventHandler { [weak self] in
             guard let self, self.connectionStatus == .connecting else { return }
             self.connectionStatus = .error
-            self.ws.disconnect()
-            // Mark device as offline
-            if let idx = self.pairedDevices.firstIndex(where: { $0.ip == ip }) {
+            self.ws.disconnect(sendClose: false)
+            if let idx = self.pairedDevices.firstIndex(where: { $0.ip == ip && $0.port == port }) {
                 self.pairedDevices[idx].isOnline = false
             }
-            self.addSystemMessage("连接失败，请检查电脑端是否在线或 IP 地址是否正确")
+            self.addSystemMessage("连接失败，请检查电脑端是否在线或地址是否正确")
             HapticManager.error()
         }
         self.connectTimer = timer
@@ -325,12 +350,13 @@ final class AppState {
     func cancelConnect() {
         connectTimer?.cancel()
         connectTimer = nil
-        ws.disconnect(sendClose: false)  // Connection not fully established, no close frame needed
+        ws.disconnect(sendClose: false)
         if connectionStatus == .connecting {
             connectionStatus = .disconnected
             authStatus = .unauthenticated
         }
         showingPairingSheet = false
+        pairingError = nil
     }
 
     func disconnect() {
@@ -343,9 +369,13 @@ final class AppState {
         connectionStatus = .disconnected
         authStatus = .unauthenticated
         lastConnectedIP = nil
+        lastConnectedPort = DiscoveredDevice.defaultPort
         remoteServerName = ""
+        remoteServerId = ""
         triedServerId = nil
+        fallbackAuthQueue = []
         showingPairingSheet = false
+        pairingError = nil
     }
 
     // MARK: - Message Handling
@@ -359,69 +389,89 @@ final class AppState {
 
         case "pairingcoderequired":
             authStatus = .pairingRequired
+            pairingError = nil
             showingPairingSheet = true
 
         case "pairingsuccess":
             connectTimer?.cancel()
             connectTimer = nil
-            // Recover serverId from the token we tried (IP may have changed)
-            if remoteServerId.isEmpty, let tried = triedServerId {
+            if let sid = json["server_id"] as? String, !sid.isEmpty {
+                remoteServerId = sid
+            } else if remoteServerId.isEmpty, let tried = triedServerId {
                 remoteServerId = tried
             }
-            // Read server name from response
             if let name = json["name"] as? String, !name.isEmpty {
                 remoteServerName = name
             }
-            // Restore device name from paired devices if still generic
-            if remoteServerName == "桌面端", !remoteServerId.isEmpty,
-               let matched = pairedDevices.first(where: { $0.id == remoteServerId }) {
-                remoteServerName = matched.name
-            }
+            if let os = json["os"] as? String { remoteServerOS = os }
+
             if let token = json["token"] as? String {
                 let key = remoteServerId.isEmpty ? remoteServerIP : remoteServerId
                 var tokens = storage.loadTokens()
                 tokens[key] = token
+                if !remoteServerId.isEmpty {
+                    tokens.removeValue(forKey: remoteServerIP)
+                }
                 storage.saveTokens(tokens)
             }
-            if let os = json["os"] as? String { remoteServerOS = os }
+
+            showingPairingSheet = false
+            pairingError = nil
             authStatus = .authenticated
             savePairedDevice()
-            // Mark connected device as online
             if let idx = pairedDevices.firstIndex(where: { $0.id == remoteServerId || $0.ip == remoteServerIP }) {
                 pairedDevices[idx].isOnline = true
+                remoteServerName = pairedDevices[idx].displayName
             }
             triedServerId = nil
+            fallbackAuthQueue = []
             HapticManager.success()
             if autoJumpToInput { selectedTab = 1 }
 
         case "authsuccess":
             connectTimer?.cancel()
             connectTimer = nil
-            // Recover serverId from the token we tried (IP may have changed)
-            if remoteServerId.isEmpty, let tried = triedServerId {
+            if let sid = json["server_id"] as? String, !sid.isEmpty {
+                if remoteServerId.isEmpty {
+                    var tokens = storage.loadTokens()
+                    if let ipToken = tokens.removeValue(forKey: remoteServerIP) {
+                        tokens[sid] = ipToken
+                        storage.saveTokens(tokens)
+                    }
+                }
+                remoteServerId = sid
+            } else if remoteServerId.isEmpty, let tried = triedServerId {
                 remoteServerId = tried
             }
-            // Read server name from response
             if let name = json["name"] as? String, !name.isEmpty {
                 remoteServerName = name
             }
-            // Restore device name from paired devices if still generic
-            if remoteServerName == "桌面端", !remoteServerId.isEmpty,
-               let matched = pairedDevices.first(where: { $0.id == remoteServerId }) {
-                remoteServerName = matched.name
-            }
             if let os = json["os"] as? String { remoteServerOS = os }
+
             authStatus = .authenticated
             savePairedDevice()
-            // Mark connected device as online
             if let idx = pairedDevices.firstIndex(where: { $0.id == remoteServerId || $0.ip == remoteServerIP }) {
                 pairedDevices[idx].isOnline = true
+                remoteServerName = pairedDevices[idx].displayName
             }
             triedServerId = nil
+            fallbackAuthQueue = []
             HapticManager.success()
             if autoJumpToInput { selectedTab = 1 }
 
         case "authfailed":
+            if triedServerId != nil {
+                if let next = fallbackAuthQueue.first {
+                    triedServerId = next.serverId
+                    fallbackAuthQueue.removeFirst()
+                    ws.send(WebSocketService.authMessage(deviceId: deviceId, token: next.token))
+                } else {
+                    triedServerId = nil
+                    ws.send(WebSocketService.requestPairingMessage(deviceName: deviceName, deviceId: deviceId))
+                }
+                return
+            }
+
             authStatus = .unauthenticated
             let key = remoteServerId.isEmpty ? remoteServerIP : remoteServerId
             var tokens = storage.loadTokens()
@@ -442,7 +492,18 @@ final class AppState {
         case "ack":
             if let msgId = json["msg_id"] as? String,
                let idx = messages.firstIndex(where: { $0.id == msgId }) {
-                messages[idx].status = .acked
+                let ok = json["ok"] as? Bool ?? true
+                messages[idx].status = ok ? .acked : .error
+            }
+
+        case "error":
+            let errMsg = (json["message"] as? String) ?? "操作失败"
+            if authStatus == .pairingRequired {
+                pairingError = errMsg
+                showingPairingSheet = true
+                HapticManager.error()
+            } else {
+                addSystemMessage("服务端错误：\(errMsg)")
             }
 
         default:
@@ -453,9 +514,9 @@ final class AppState {
     // MARK: - Pairing
 
     func submitPairingCode(_ code: String) {
+        pairingError = nil
         ws.send(WebSocketService.verifyPairingMessage(
             deviceId: deviceId, deviceName: deviceName, code: code))
-        showingPairingSheet = false
         HapticManager.impact(.medium)
     }
 
@@ -464,33 +525,30 @@ final class AppState {
     private func savePairedDevice() {
         guard !remoteServerIP.isEmpty else { return }
         let deviceId = remoteServerId.isEmpty ? remoteServerIP : remoteServerId
-        let cleanName: String
-        if let range = remoteServerName.range(of: " (") {
-            cleanName = String(remoteServerName[..<range.lowerBound])
-        } else if let range = remoteServerName.range(of: "(") {
-            cleanName = String(remoteServerName[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
-        } else {
-            cleanName = remoteServerName
-        }
-        let device = DiscoveredDevice(
-            id: deviceId,
-            name: cleanName,
-            ip: remoteServerIP,
-            os: remoteServerOS,
-            discoveredAt: .now
-        )
+        let cleanName = stripParens(remoteServerName)
 
-        // Match by serverId first (stable identity), then by IP, then by name
         let idx: Int?
         if !remoteServerId.isEmpty {
             idx = pairedDevices.firstIndex(where: { $0.id == remoteServerId })
+                ?? pairedDevices.firstIndex(where: { $0.ip == remoteServerIP && $0.id == $0.ip })
         } else {
             idx = pairedDevices.firstIndex(where: { $0.ip == remoteServerIP })
                 ?? pairedDevices.firstIndex(where: { $0.name == cleanName && !cleanName.isEmpty })
         }
 
+        let existingAlias = idx.flatMap { pairedDevices[$0].alias }
+        let device = DiscoveredDevice(
+            id: deviceId,
+            name: cleanName,
+            ip: remoteServerIP,
+            port: remoteServerPort,
+            os: remoteServerOS.isEmpty ? nil : remoteServerOS,
+            alias: existingAlias,
+            discoveredAt: .now,
+            isOnline: true
+        )
+
         if let idx {
-            // Update existing device (IP may have changed)
             pairedDevices[idx] = device
         } else {
             pairedDevices.insert(device, at: 0)
@@ -498,39 +556,38 @@ final class AppState {
         storage.savePairedDevices(pairedDevices)
     }
 
-    func toggleFavorite(_ device: DiscoveredDevice) {
-        if let idx = pairedDevices.firstIndex(where: { $0.id == device.id }) {
-            pairedDevices.remove(at: idx)
-        } else {
-            pairedDevices.append(device)
-        }
-        storage.savePairedDevices(pairedDevices)
-    }
-
-    func isPaired(_ device: DiscoveredDevice) -> Bool {
-        pairedDevices.contains(where: { $0.id == device.id })
-    }
-
     func removePairedDevice(id: String) {
-        if connectionStatus == .connected && (remoteServerId == id || remoteServerIP == id) {
-            ws.send(WebSocketService.unpairMessage())
-            disconnect()
-        }
+        let isCurrent = connectionStatus == .connected && (remoteServerId == id || remoteServerIP == id)
         pairedDevices.removeAll(where: { $0.id == id })
         storage.savePairedDevices(pairedDevices)
         var tokens = storage.loadTokens()
         tokens.removeValue(forKey: id)
         storage.saveTokens(tokens)
+
+        if isCurrent {
+            ws.send(WebSocketService.unpairMessage()) { [weak self] _ in
+                self?.disconnect()
+            }
+        }
     }
 
     // MARK: - Sending Text
 
     func sendText() {
-        guard connectionStatus == .connected, authStatus == .authenticated else { return }
-        let text = inputText.trimmingCharacters(in: .whitespaces)
-        guard !text.isEmpty else { return }
+        guard !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        let text = inputText
+        if sendDirectText(text) {
+            inputText = ""
+        }
+    }
 
-        let msgId = "\(Int(Date().timeIntervalSince1970 * 1000))"
+    @discardableResult
+    func sendDirectText(_ text: String) -> Bool {
+        guard connectionStatus == .connected, authStatus == .authenticated else { return false }
+        guard !text.isEmpty else { return false }
+
+        msgSeq += 1
+        let msgId = "\(Int(Date().timeIntervalSince1970 * 1000))_\(msgSeq)"
         let message = Message(id: msgId, text: text, status: .sending)
         messages.append(message)
 
@@ -539,33 +596,51 @@ final class AppState {
             messages[idx].status = .sent
         }
 
-        inputText = ""
         HapticManager.success()
         addCharCount(text.count)
+        return true
     }
 
     // MARK: - Statistics
 
-    private func checkToday() {
-        let key = Self.todayKey()
-        if todayDate != key {
-            todayDate = key
+    func refreshDailyStats() {
+        let today = Self.todayKey()
+        if todayDate != today {
+            todayDate = today
             todayChars = 0
-            storage.todayDate = key
+            storage.todayDate = today
             storage.todayChars = 0
         }
+        if !lastInputDate.isEmpty && lastInputDate != today {
+            let days = Self.daysBetween(lastInputDate, today)
+            if days > 1 && streakDays != 0 {
+                streakDays = 0
+                storage.streakDays = 0
+            }
+        }
+    }
+
+    var dailyAverageChars: Int {
+        guard totalChars > 0 else { return 0 }
+        let today = Self.todayKey()
+        let start = firstInputDate.isEmpty ? today : firstInputDate
+        let activeDays = max(1, Self.daysBetween(start, today) + 1)
+        return totalChars / activeDays
     }
 
     private func addCharCount(_ count: Int) {
         let previousLevel = currentMilestone
-        checkToday()
+        refreshDailyStats()
         updateStreak()
+        if firstInputDate.isEmpty {
+            firstInputDate = Self.todayKey()
+            storage.firstInputDate = firstInputDate
+        }
         totalChars += count
         todayChars += count
         storage.totalChars = totalChars
         storage.todayChars = todayChars
 
-        // Check for milestone unlock
         let newLevel = currentMilestone
         if newLevel.threshold > previousLevel.threshold {
             newAchievement = newLevel
@@ -594,22 +669,13 @@ final class AppState {
     private func updateStreak() {
         let today = Self.todayKey()
         if lastInputDate.isEmpty {
-            // First time
             streakDays = 1
-        } else if lastInputDate == today {
-            // Already counted today
-        } else {
-            // Check if yesterday
-            let formatter = DateFormatter()
-            formatter.dateFormat = "yyyy-MM-dd"
-            if let lastDate = formatter.date(from: lastInputDate),
-               let todayDate = formatter.date(from: today) {
-                let days = Calendar.current.dateComponents([.day], from: lastDate, to: todayDate).day ?? 0
-                if days == 1 {
-                    streakDays += 1
-                } else if days > 1 {
-                    streakDays = 1
-                }
+        } else if lastInputDate != today {
+            let days = Self.daysBetween(lastInputDate, today)
+            if days == 1 {
+                streakDays += 1
+            } else if days > 1 {
+                streakDays = 1
             }
         }
         lastInputDate = today
@@ -617,10 +683,28 @@ final class AppState {
         storage.lastInputDate = lastInputDate
     }
 
+    private static func daysBetween(_ fromKey: String, _ toKey: String) -> Int {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy-MM-dd"
+        guard let d1 = formatter.date(from: fromKey),
+              let d2 = formatter.date(from: toKey) else { return 0 }
+        return Calendar.current.dateComponents([.day], from: d1, to: d2).day ?? 0
+    }
+
     private static func todayKey() -> String {
         let f = DateFormatter()
         f.dateFormat = "yyyy-MM-dd"
         return f.string(from: Date())
+    }
+
+    private func stripParens(_ name: String) -> String {
+        if let range = name.range(of: " (") {
+            return String(name[..<range.lowerBound])
+        }
+        if let range = name.range(of: "(") {
+            return String(name[..<range.lowerBound]).trimmingCharacters(in: .whitespaces)
+        }
+        return name
     }
 
     // MARK: - System Messages
@@ -635,13 +719,11 @@ final class AppState {
         isCheckingUpdate = true
         do {
             let info = try await UpdateService.checkForUpdate()
-            // Manual check: always show if update exists, ignore skip
             if !silent && info.skipped {
                 updateInfo = UpdateInfo(
                     currentVersion: info.currentVersion,
                     latestVersion: info.latestVersion,
                     releaseNotes: info.releaseNotes,
-                    downloadUrl: info.downloadUrl,
                     repoUrl: info.repoUrl,
                     available: true,
                     skipped: false
@@ -685,21 +767,25 @@ final class AppState {
 
     func renamePairedDevice(id: String, alias: String) {
         if let idx = pairedDevices.firstIndex(where: { $0.id == id }) {
-            pairedDevices[idx].alias = alias.isEmpty ? nil : alias
+            let trimmed = alias.trimmingCharacters(in: .whitespacesAndNewlines)
+            pairedDevices[idx].alias = trimmed.isEmpty ? nil : trimmed
             storage.savePairedDevices(pairedDevices)
+            if remoteServerId == id || remoteServerIP == id {
+                remoteServerName = pairedDevices[idx].displayName
+            }
         }
     }
 
     // MARK: - App Lifecycle
 
     func onAppResume() {
+        refreshDailyStats()
         if let ip = lastConnectedIP, connectionStatus == .disconnected {
-            connect(to: ip)
+            connect(to: ip, port: lastConnectedPort)
         }
     }
 
     func onAppBackground() {
-        // Disconnect cleanly so server knows we're gone
         if connectionStatus == .connected || connectionStatus == .connecting {
             connectTimer?.cancel()
             connectTimer = nil

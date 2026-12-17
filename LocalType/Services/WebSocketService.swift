@@ -9,10 +9,12 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
     private var reconnectAttempts = 0
     private let maxReconnectAttempts = 5
     private var isDisconnecting = false
+    private var hasOpened = false
 
     var onMessage: (@MainActor @Sendable ([String: Any]) -> Void)?
     var onConnected: (@MainActor @Sendable () -> Void)?
     var onDisconnected: (@MainActor @Sendable () -> Void)?
+    var onReconnecting: (@MainActor @Sendable () -> Void)?
     var onError: (@MainActor @Sendable (String) -> Void)?
 
     private var lastConnectedIP: String?
@@ -29,6 +31,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
 
     func connect(to ip: String, port: Int = DiscoveredDevice.defaultPort) {
         isDisconnecting = false
+        hasOpened = false
         lastConnectedIP = ip
         lastConnectedPort = port
         reconnectAttempts = 0
@@ -37,6 +40,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
 
     func disconnect(sendClose: Bool = true) {
         isDisconnecting = true
+        hasOpened = false
         stopReconnect()
         stopHeartbeat()
         if let task {
@@ -114,8 +118,11 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
                     self.receiveLoop()
                 case .failure:
                     self.stopHeartbeat()
+                    let shouldReconnect = self.hasOpened
                     self.onDisconnected?()
-                    self.tryReconnect()
+                    if shouldReconnect {
+                        self.tryReconnect()
+                    }
                 }
             }
         }
@@ -172,6 +179,9 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
         let port = lastConnectedPort
         reconnectAttempts += 1
         stopReconnect()
+        Task { @MainActor [weak self] in
+            self?.onReconnecting?()
+        }
         let timer = DispatchSource.makeTimerSource(queue: .main)
         timer.schedule(deadline: .now() + delay)
         timer.setEventHandler { [weak self] in
@@ -192,6 +202,7 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
                     didOpenWithProtocol protocol: String?) {
         Task { @MainActor [weak self] in
             guard let self, self.task === webSocketTask, !self.isDisconnecting else { return }
+            self.hasOpened = true
             self.stopReconnect()
             self.reconnectAttempts = 0
             self.startHeartbeat()
@@ -211,23 +222,23 @@ final class WebSocketService: NSObject, @unchecked Sendable, URLSessionDelegate,
 
     // MARK: - Protocol Messages
 
-    static func authMessage(deviceId: String, token: String) -> [String: Any] {
+    nonisolated static func authMessage(deviceId: String, token: String) -> [String: Any] {
         ["type": "auth", "device_id": deviceId, "token": token, "os": "ios"]
     }
 
-    static func requestPairingMessage(deviceName: String, deviceId: String) -> [String: Any] {
+    nonisolated static func requestPairingMessage(deviceName: String, deviceId: String) -> [String: Any] {
         ["type": "requestpairing", "device_name": deviceName, "device_id": deviceId, "os": "ios"]
     }
 
-    static func verifyPairingMessage(deviceId: String, deviceName: String, code: String) -> [String: Any] {
+    nonisolated static func verifyPairingMessage(deviceId: String, deviceName: String, code: String) -> [String: Any] {
         ["type": "verifypairing", "device_id": deviceId, "device_name": deviceName, "code": code, "os": "ios"]
     }
 
-    static func sendMessage(content: String, method: String, msgId: String) -> [String: Any] {
+    nonisolated static func sendMessage(content: String, method: String, msgId: String) -> [String: Any] {
         ["type": "send", "content": content, "method": method, "msg_id": msgId]
     }
 
-    static func unpairMessage() -> [String: Any] {
+    nonisolated static func unpairMessage() -> [String: Any] {
         ["type": "unpair"]
     }
 }

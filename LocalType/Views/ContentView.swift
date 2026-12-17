@@ -35,6 +35,23 @@ struct ContentView: View {
             }
             .tint(appState.accentColor.color)
 
+            if appState.showingPairingSheet {
+                ZStack {
+                    Color.black.opacity(0.25)
+                        .ignoresSafeArea()
+                        .onTapGesture {
+                            appState.disconnect()
+                        }
+
+                    PairingSheet()
+                }
+                .transition(.asymmetric(
+                    insertion: .opacity.combined(with: .scale(scale: 0.92)),
+                    removal: .opacity.combined(with: .scale(scale: 0.96))
+                ))
+                .zIndex(9)
+            }
+
             if appState.showingAchievement, let milestone = appState.newAchievement {
                 CelebrationOverlay(
                     milestone: milestone,

@@ -1,4 +1,6 @@
 import Foundation
+import Network
+import os
 import UIKit
 
 enum ConnectionStatus: String {
@@ -97,12 +99,6 @@ final class AppState {
     private var triedServerId: String?
     private var fallbackAuthQueue: [(serverId: String, token: String)] = []
     private var msgSeq: Int = 0
-    @ObservationIgnored private lazy var probeSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 2
-        config.timeoutIntervalForResource = 2
-        return URLSession(configuration: config, delegate: InsecureDelegate(), delegateQueue: nil)
-    }()
 
     init() {
         deviceId = storage.deviceId
@@ -182,6 +178,15 @@ final class AppState {
         let startTime = Date()
         let group = DispatchGroup()
         for device in pairedDevices {
+            let isCurrentlyConnected = connectionStatus == .connected &&
+                ((!remoteServerId.isEmpty && remoteServerId == device.id) ||
+                    (remoteServerIP == device.ip && remoteServerPort == device.port))
+            if isCurrentlyConnected {
+                if let idx = pairedDevices.firstIndex(where: { $0.id == device.id }) {
+                    pairedDevices[idx].isOnline = true
+                }
+                continue
+            }
             group.enter()
             probeDevice(ip: device.ip, port: device.port) { [weak self] online in
                 Task { @MainActor in
@@ -196,39 +201,53 @@ final class AppState {
         group.notify(queue: .main) { [weak self] in
             self?.storage.savePairedDevices(self?.pairedDevices ?? [])
             let elapsed = Date().timeIntervalSince(startTime)
-            let remaining = max(0, 3.0 - elapsed)
+            let remaining = max(0, 1.0 - elapsed)
             DispatchQueue.main.asyncAfter(deadline: .now() + remaining) {
                 self?.isProbing = false
             }
         }
     }
 
-    private func probeDevice(ip: String, port: Int, completion: @escaping @Sendable (Bool) -> Void) {
-        guard let url = URL(string: "https://\(ip):\(port)") else {
+    nonisolated private func probeDevice(ip: String, port: Int, completion: @escaping @Sendable (Bool) -> Void) {
+        guard (1024...65535).contains(port),
+              let nwPort = NWEndpoint.Port(rawValue: UInt16(port)) else {
             completion(false)
             return
         }
-        let task = probeSession.dataTask(with: url) { _, _, error in
-            if error == nil {
-                completion(true)
-                return
+        let queue = DispatchQueue(label: "com.localtype.probe.\(ip).\(port)")
+        let connection = NWConnection(host: NWEndpoint.Host(ip), port: nwPort, using: .tcp)
+        let done = OSAllocatedUnfairLock(initialState: false)
+        let finish: @Sendable (Bool) -> Void = { online in
+            let shouldComplete = done.withLock { state -> Bool in
+                if state { return false }
+                state = true
+                return true
             }
-            if let urlError = error as? URLError {
-                let reachableCodes: Set<URLError.Code> = [
-                    .badServerResponse,
-                    .cannotParseResponse,
-                    .zeroByteResource,
-                ]
-                completion(reachableCodes.contains(urlError.code))
-                return
-            }
-            completion(false)
+            guard shouldComplete else { return }
+            connection.stateUpdateHandler = nil
+            connection.cancel()
+            completion(online)
         }
-        task.resume()
+
+        connection.stateUpdateHandler = { state in
+            switch state {
+            case .ready:
+                finish(true)
+            case .failed, .cancelled:
+                finish(false)
+            default:
+                break
+            }
+        }
+        connection.start(queue: queue)
+        queue.asyncAfter(deadline: .now() + 2.0) {
+            finish(false)
+        }
     }
 
-    private class InsecureDelegate: NSObject, URLSessionDelegate, @unchecked Sendable {
-        func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge,
+    nonisolated private final class InsecureTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        didReceive challenge: URLAuthenticationChallenge,
                         completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
             if let trust = challenge.protectionSpace.serverTrust {
                 completionHandler(.useCredential, URLCredential(trust: trust))
@@ -243,6 +262,8 @@ final class AppState {
     private func setupWebSocket() {
         ws.onConnected = { [weak self] in
             guard let self else { return }
+            self.connectTimer?.cancel()
+            self.connectTimer = nil
             self.connectionStatus = .connected
             let cleanName = self.stripParens(self.remoteServerName)
             self.addSystemMessage("已连接到 \(cleanName)")
@@ -278,6 +299,13 @@ final class AppState {
                 self.showingPairingSheet = false
                 self.pairingError = nil
                 self.addSystemMessage("已断开连接")
+            }
+        }
+
+        ws.onReconnecting = { [weak self] in
+            guard let self else { return }
+            if self.connectionStatus != .connected {
+                self.connectionStatus = .connecting
             }
         }
 
@@ -473,21 +501,29 @@ final class AppState {
             }
 
             authStatus = .unauthenticated
-            let key = remoteServerId.isEmpty ? remoteServerIP : remoteServerId
-            var tokens = storage.loadTokens()
-            tokens.removeValue(forKey: key)
-            storage.saveTokens(tokens)
+            clearCurrentRemotePairing()
             HapticManager.error()
             disconnect()
 
         case "unpaired":
-            let key = remoteServerId.isEmpty ? remoteServerIP : remoteServerId
-            pairedDevices.removeAll(where: { $0.id == key })
-            storage.savePairedDevices(pairedDevices)
-            var tokens = storage.loadTokens()
-            tokens.removeValue(forKey: key)
-            storage.saveTokens(tokens)
+            clearCurrentRemotePairing()
             disconnect()
+
+        case "portchanged":
+            if let newPort = json["port"] as? Int, (1024...65535).contains(newPort) {
+                let targetIP = remoteServerIP
+                let targetId = remoteServerId
+                if let idx = pairedDevices.firstIndex(where: {
+                    (!targetId.isEmpty && $0.id == targetId) || $0.ip == targetIP
+                }) {
+                    pairedDevices[idx].port = newPort
+                    storage.savePairedDevices(pairedDevices)
+                }
+                addSystemMessage("电脑端端口已切换至 \(newPort)，正在重新连接...")
+                if !targetIP.isEmpty {
+                    connect(to: targetIP, port: newPort)
+                }
+            }
 
         case "ack":
             if let msgId = json["msg_id"] as? String,
@@ -556,18 +592,97 @@ final class AppState {
         storage.savePairedDevices(pairedDevices)
     }
 
-    func removePairedDevice(id: String) {
-        let isCurrent = connectionStatus == .connected && (remoteServerId == id || remoteServerIP == id)
-        pairedDevices.removeAll(where: { $0.id == id })
+    private func clearCurrentRemotePairing() {
+        let serverId = remoteServerId
+        let ip = remoteServerIP
+        pairedDevices.removeAll { device in
+            (!serverId.isEmpty && device.id == serverId) ||
+            (!ip.isEmpty && (device.id == ip || device.ip == ip))
+        }
         storage.savePairedDevices(pairedDevices)
         var tokens = storage.loadTokens()
+        if !serverId.isEmpty { tokens.removeValue(forKey: serverId) }
+        if !ip.isEmpty { tokens.removeValue(forKey: ip) }
+        storage.saveTokens(tokens)
+    }
+
+    func removePairedDevice(id: String) {
+        let targetDevice = pairedDevices.first(where: { $0.id == id })
+        var tokens = storage.loadTokens()
+        let savedToken = tokens[id] ?? targetDevice.flatMap { tokens[$0.ip] }
+        let isCurrent = connectionStatus == .connected &&
+            (remoteServerId == id || remoteServerIP == id || (targetDevice != nil && remoteServerIP == targetDevice!.ip))
+
+        pairedDevices.removeAll(where: { $0.id == id })
+        storage.savePairedDevices(pairedDevices)
         tokens.removeValue(forKey: id)
+        if let ip = targetDevice?.ip {
+            tokens.removeValue(forKey: ip)
+        }
         storage.saveTokens(tokens)
 
         if isCurrent {
             ws.send(WebSocketService.unpairMessage()) { [weak self] _ in
                 self?.disconnect()
             }
+        } else if let device = targetDevice, let savedToken {
+            sendRemoteUnpair(ip: device.ip, port: device.port, deviceId: deviceId, token: savedToken)
+        }
+    }
+
+    nonisolated private func sendRemoteUnpair(ip: String, port: Int, deviceId: String, token: String) {
+        guard let url = URL(string: "wss://\(ip):\(port)") else { return }
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 2
+        config.timeoutIntervalForResource = 2
+        let session = URLSession(configuration: config, delegate: InsecureTaskDelegate(), delegateQueue: nil)
+        let wsTask = session.webSocketTask(with: url)
+        wsTask.resume()
+
+        let authPayload = WebSocketService.authMessage(deviceId: deviceId, token: token)
+        guard let authData = try? JSONSerialization.data(withJSONObject: authPayload),
+              let authStr = String(data: authData, encoding: .utf8) else {
+            wsTask.cancel()
+            session.invalidateAndCancel()
+            return
+        }
+
+        wsTask.send(.string(authStr)) { error in
+            guard error == nil else {
+                wsTask.cancel()
+                session.invalidateAndCancel()
+                return
+            }
+            wsTask.receive { result in
+                if case .success(let message) = result {
+                    let text: String? = switch message {
+                    case .string(let s): s
+                    case .data(let d): String(data: d, encoding: .utf8)
+                    @unknown default: nil
+                    }
+                    if let text,
+                       let data = text.data(using: .utf8),
+                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       (json["type"] as? String) == "authsuccess",
+                       let unpairData = try? JSONSerialization.data(withJSONObject: WebSocketService.unpairMessage()),
+                       let unpairStr = String(data: unpairData, encoding: .utf8) {
+                        wsTask.send(.string(unpairStr)) { _ in
+                            DispatchQueue.global().asyncAfter(deadline: .now() + 0.12) {
+                                wsTask.cancel(with: .goingAway, reason: nil)
+                                session.invalidateAndCancel()
+                            }
+                        }
+                        return
+                    }
+                }
+                wsTask.cancel()
+                session.invalidateAndCancel()
+            }
+        }
+
+        DispatchQueue.global().asyncAfter(deadline: .now() + 2.5) {
+            wsTask.cancel()
+            session.invalidateAndCancel()
         }
     }
 

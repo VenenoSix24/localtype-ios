@@ -94,7 +94,7 @@ struct StatisticsView: View {
                         Image(systemName: "lock.shield.fill")
                             .font(.caption)
                             .foregroundStyle(.green)
-                        Text("所有数据仅保存在本地，不会上传")
+                        Text("数据仅保存在本地")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                     }

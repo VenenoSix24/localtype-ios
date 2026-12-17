@@ -184,7 +184,7 @@ struct SettingsView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("连接后跳转输入页")
                                 .font(.body)
-                            Text("连接成功后自动切换到输入页面")
+                            Text("连接后自动切到输入页")
                                 .font(.caption)
                                 .foregroundStyle(.tertiary)
                         }

@@ -102,7 +102,7 @@ struct DeviceManagementView: View {
                             showUnpairConfirm = nil
                         }
                     } message: {
-                        Text("取消后需要重新配对才能连接。")
+                        Text("取消后需重新配对")
                     }
                 }
             }

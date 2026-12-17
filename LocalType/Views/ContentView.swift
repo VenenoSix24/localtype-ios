@@ -7,32 +7,46 @@ struct ContentView: View {
     var body: some View {
         @Bindable var state = appState
 
-        TabView(selection: $state.selectedTab) {
-            Tab("连接", systemImage: "wifi", value: 0) {
-                NavigationStack {
-                    ConnectionView()
+        ZStack {
+            TabView(selection: $state.selectedTab) {
+                Tab("连接", systemImage: "wifi", value: 0) {
+                    NavigationStack {
+                        ConnectionView()
+                    }
+                }
+
+                Tab("输入", systemImage: "keyboard", value: 1) {
+                    NavigationStack {
+                        InputView()
+                    }
+                }
+
+                Tab("统计", systemImage: "trophy", value: 2) {
+                    NavigationStack {
+                        StatisticsView()
+                    }
+                }
+
+                Tab("设置", systemImage: "gearshape", value: 3) {
+                    NavigationStack {
+                        SettingsView()
+                    }
                 }
             }
+            .tint(appState.accentColor.color)
 
-            Tab("输入", systemImage: "keyboard", value: 1) {
-                NavigationStack {
-                    InputView()
+            if appState.showingAchievement, let milestone = appState.newAchievement {
+                CelebrationOverlay(
+                    milestone: milestone,
+                    accentColor: appState.accentColor.color
+                ) {
+                    appState.showingAchievement = false
+                    appState.newAchievement = nil
                 }
-            }
-
-            Tab("统计", systemImage: "trophy", value: 2) {
-                NavigationStack {
-                    StatisticsView()
-                }
-            }
-
-            Tab("设置", systemImage: "gearshape", value: 3) {
-                NavigationStack {
-                    SettingsView()
-                }
+                .zIndex(10)
+                .transition(.opacity)
             }
         }
-        .tint(appState.accentColor.color)
         .onChange(of: state.selectedTab) { _, _ in HapticManager.selection() }
         .onAppear {
             Task { await appState.checkForUpdate(silent: true) }

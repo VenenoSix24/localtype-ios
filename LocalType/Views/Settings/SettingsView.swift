@@ -216,14 +216,7 @@ struct SettingsView: View {
             Section {
                 Button {
                     Task {
-                        let timeoutTask = Task {
-                            try? await Task.sleep(nanoseconds: 10_000_000_000)
-                            if appState.isCheckingUpdate {
-                                showUpdateFailed = true
-                            }
-                        }
                         await appState.checkForUpdate(silent: false)
-                        timeoutTask.cancel()
                         if let info = appState.updateInfo {
                             if !info.available {
                                 showUpToDate = true
@@ -343,7 +336,10 @@ struct SettingsView: View {
             TextField("设备名称", text: $nameText)
             Button("取消", role: .cancel) {}
             Button("保存") {
-                appState.deviceName = nameText
+                let trimmed = nameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    appState.deviceName = trimmed
+                }
             }
         } message: {
             Text("当前名称：\(appState.deviceName)")

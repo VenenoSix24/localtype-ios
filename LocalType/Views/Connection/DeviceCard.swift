@@ -30,7 +30,7 @@ struct DeviceCard: View {
                         .lineLimit(1)
 
                     HStack(spacing: 6) {
-                        Text(device.ip)
+                        Text(device.addressLabel)
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospaced()

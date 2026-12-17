@@ -4,7 +4,6 @@ struct UpdateInfo: Sendable, Equatable {
     let currentVersion: String
     let latestVersion: String
     let releaseNotes: String
-    let downloadUrl: String
     let repoUrl: String
     let available: Bool
     let skipped: Bool
@@ -17,6 +16,7 @@ enum UpdateService {
         let currentVersion = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.0.0"
 
         var request = URLRequest(url: apiURL)
+        request.timeoutInterval = 10
         request.setValue("application/vnd.github.v3+json", forHTTPHeaderField: "Accept")
 
         let (data, response) = try await URLSession.shared.data(for: request)
@@ -32,29 +32,19 @@ enum UpdateService {
 
         if compareVersions(latestVersion, currentVersion) <= 0 {
             return UpdateInfo(currentVersion: currentVersion, latestVersion: latestVersion,
-                              releaseNotes: releaseNotes, downloadUrl: "", repoUrl: htmlUrl,
+                              releaseNotes: releaseNotes, repoUrl: htmlUrl,
                               available: false, skipped: false)
         }
 
         let skipped = StorageService.shared.skippedVersion == latestVersion
 
-        let assets = json["assets"] as? [[String: Any]] ?? []
-        let downloadUrl = findDownloadUrl(assets) ?? htmlUrl
-
         return UpdateInfo(currentVersion: currentVersion, latestVersion: latestVersion,
-                          releaseNotes: releaseNotes, downloadUrl: downloadUrl, repoUrl: htmlUrl,
+                          releaseNotes: releaseNotes, repoUrl: htmlUrl,
                           available: true, skipped: skipped)
     }
 
     static func skipVersion(_ version: String) {
         StorageService.shared.skippedVersion = version
-    }
-
-    private static func findDownloadUrl(_ assets: [[String: Any]]) -> String? {
-        if let ipa = assets.first(where: { ($0["name"] as? String ?? "").hasSuffix(".ipa") }) {
-            return ipa["browser_download_url"] as? String
-        }
-        return nil
     }
 
     private static func compareVersions(_ a: String, _ b: String) -> Int {

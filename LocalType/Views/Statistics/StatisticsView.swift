@@ -53,7 +53,7 @@ struct StatisticsView: View {
                             icon: "divide.circle",
                             iconColor: .purple,
                             label: "日均输入",
-                            value: formatNumber(max(appState.totalChars / 30, appState.todayChars)),
+                            value: formatNumber(appState.dailyAverageChars),
                             unit: "字符"
                         )
                         StatCard(
@@ -108,22 +108,10 @@ struct StatisticsView: View {
             }
             .navigationTitle("统计")
             .onAppear {
+                appState.refreshDailyStats()
                 withAnimation {
                     cardsAppeared = true
                 }
-            }
-
-            // Celebration overlay
-            if appState.showingAchievement, let milestone = appState.newAchievement {
-                CelebrationOverlay(
-                    milestone: milestone,
-                    accentColor: appState.accentColor.color
-                ) {
-                    appState.showingAchievement = false
-                    appState.newAchievement = nil
-                }
-                .zIndex(1)
-                .transition(.opacity)
             }
         }
         .sheet(isPresented: $showAchievementSheet) {
